@@ -1,0 +1,257 @@
+#!/usr/bin/env bash
+# build-kernel-deb.sh — Download a kernel from kernel.org and build a Debian package
+# Usage: ./build-kernel-deb.sh <version> [build-dir]
+# Example: ./surf_build_kernel 6.9.3
+# Example: ./surf_build_kernel 6.9.3 /tmp/kernelbuild
+
+set -euo pipefail
+
+# ── colours ────────────────────────────────────────────────────────────────────
+RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; CYAN='\033[0;36m'; NC='\033[0m'
+info()    { echo -e "${CYAN}[INFO]${NC}  $*"; }
+success() { echo -e "${GREEN}[OK]${NC}    $*"; }
+warn()    { echo -e "${YELLOW}[WARN]${NC}  $*"; }
+die()     { echo -e "${RED}[ERROR]${NC} $*" >&2; exit 1; }
+
+# ── usage ──────────────────────────────────────────────────────────────────────
+usage() {
+    cat <<EOF
+Usage: $(basename "$0") <kernel-version> [build-dir]
+
+Arguments:
+  kernel-version   Full version string, e.g. 6.9.3 or 6.1.90
+  build-dir        Directory to use for downloading and building
+                   (default: \$HOME/kernel-build)
+
+Examples:
+  $(basename "$0") 6.9.3
+  $(basename "$0") 6.1.90 /var/tmp/kbuild
+
+The script will:
+  1. Download linux-<version>.tar.xz from kernel.org
+  2. Verify the tarball's SHA-256 against kernel.org's sha256sums.asc
+  3. Extract the sources
+  4. Copy the running kernel's .config (from /boot or /proc/config.gz)
+  5. Disable distro-specific signing-key paths and LOCALVERSION_AUTO
+  6. Run 'make olddefconfig' to adapt the config to the new version
+  7. Build a set of installable Debian packages via 'make bindeb-pkg'
+EOF
+    exit 1
+}
+
+# ── argument parsing ───────────────────────────────────────────────────────────
+[[ $# -lt 1 ]] && usage
+
+KVER="$1"
+BUILD_ROOT="${2:-$HOME/kernel-build}"
+
+# Basic sanity check on the version string
+if ! [[ "$KVER" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+    die "Version '$KVER' does not look like a valid kernel version (e.g. 6.9.3)"
+fi
+
+# ── dependency check ───────────────────────────────────────────────────────────
+# Build deps and the apt package that provides them.
+# pahole (from 'dwarves') is required when CONFIG_DEBUG_INFO_BTF=y, which is the
+# default in most distro configs.
+info "Checking required tools …"
+declare -A DEPS=(
+    [wget]=wget
+    [make]=build-essential
+    [gcc]=build-essential
+    [bc]=bc
+    [flex]=flex
+    [bison]=bison
+    [fakeroot]=fakeroot
+    [pahole]=dwarves
+    [rsync]=rsync          # used during 'make headers_install'
+    [cpio]=cpio            # used for initramfs / install paths
+)
+# Library headers that aren't on PATH — check the package state instead.
+LIB_PKGS=(libelf-dev libssl-dev)
+
+is_pkg_installed() {
+    dpkg-query -W -f='${Status}' "$1" 2>/dev/null \
+        | grep -q 'install ok installed'
+}
+
+MISSING_PKGS=()
+for cmd in "${!DEPS[@]}"; do
+    command -v "$cmd" &>/dev/null || MISSING_PKGS+=("${DEPS[$cmd]}")
+done
+for pkg in "${LIB_PKGS[@]}"; do
+    is_pkg_installed "$pkg" || MISSING_PKGS+=("$pkg")
+done
+
+if [[ ${#MISSING_PKGS[@]} -gt 0 ]]; then
+    # Deduplicate
+    readarray -t MISSING_PKGS < <(printf '%s\n' "${MISSING_PKGS[@]}" | sort -u)
+    echo
+    warn "Missing build dependencies: ${MISSING_PKGS[*]}"
+    warn "Install them with:"
+    warn "  sudo apt install ${MISSING_PKGS[*]}"
+    echo
+    if [[ "${SKIP_DEPS_CHECK:-0}" == "1" ]]; then
+        warn "SKIP_DEPS_CHECK=1 set — continuing anyway. Build will likely fail."
+    else
+        die "Refusing to start: the build will fail without these packages.
+        Install them, or re-run with SKIP_DEPS_CHECK=1 to override."
+    fi
+fi
+
+# ── locate current kernel .config ─────────────────────────────────────────────
+find_config() {
+    local running; running="$(uname -r)"
+    # Prefer the config for the running kernel; fall back to any config in /boot
+    for candidate in \
+        "/boot/config-${running}" \
+        /boot/config-* \
+        /proc/config.gz
+    do
+        [[ -f "$candidate" ]] && { echo "$candidate"; return; }
+    done
+    return 1
+}
+
+CONFIG_SRC="$(find_config)" || die "No kernel .config found in /boot or /proc/config.gz"
+success "Found kernel config: $CONFIG_SRC"
+
+# ── derive the kernel.org URL ─────────────────────────────────────────────────
+# kernel.org layout: /pub/linux/kernel/v<major>.x/linux-<version>.tar.xz
+MAJOR="${KVER%%.*}"
+TARBALL="linux-${KVER}.tar.xz"
+BASE_URL="https://cdn.kernel.org/pub/linux/kernel/v${MAJOR}.x"
+TARBALL_URL="${BASE_URL}/${TARBALL}"
+SHA256_URL="${BASE_URL}/sha256sums.asc"
+
+# ── prepare build directory ────────────────────────────────────────────────────
+mkdir -p "$BUILD_ROOT"
+cd "$BUILD_ROOT"
+info "Working directory: $BUILD_ROOT"
+
+# Disk-space sanity check — a full build needs ~20 GB.
+AVAIL_GB=$(df -BG --output=avail "$BUILD_ROOT" | tail -1 | tr -dc '0-9')
+if [[ -n "$AVAIL_GB" && "$AVAIL_GB" -lt 20 ]]; then
+    warn "Only ${AVAIL_GB} GB free in $BUILD_ROOT — a full kernel build typically needs ~20 GB."
+fi
+
+# ── download ───────────────────────────────────────────────────────────────────
+if [[ -f "$TARBALL" ]]; then
+    warn "Tarball already present, skipping download: $TARBALL"
+else
+    info "Downloading $TARBALL_URL …"
+    wget --progress=bar:force -c "$TARBALL_URL"
+fi
+success "Tarball ready."
+
+# ── checksum verification (best-effort) ───────────────────────────────────────
+# NOTE: do NOT use `grep ... | awk ...` here. With `set -euo pipefail`, if grep
+# finds no match it exits 1, pipefail propagates that through $(...), and the
+# assignment trips errexit — the script exits silently without ever reaching
+# the "skipping verification" warn. A single awk works in one process and
+# exits 0 even when nothing matches.
+info "Attempting checksum verification …"
+if wget -q -O sha256sums.asc "$SHA256_URL"; then
+    EXPECTED=$(awk -v f="$TARBALL" '$2 == f {print $1; exit}' sha256sums.asc)
+    if [[ -n "$EXPECTED" ]]; then
+        ACTUAL=$(sha256sum "$TARBALL" | awk '{print $1}')
+        if [[ "$EXPECTED" == "$ACTUAL" ]]; then
+            success "SHA-256 checksum verified."
+        else
+            die "SHA-256 mismatch!\n  expected: $EXPECTED\n  actual:   $ACTUAL"
+        fi
+    else
+        warn "$TARBALL not yet in sha256sums.asc — skipping verification."
+        warn "(This is normal for releases published in the last few minutes.)"
+    fi
+else
+    warn "Could not download sha256sums.asc — skipping verification."
+fi
+
+# ── extract ────────────────────────────────────────────────────────────────────
+SRC_DIR="$BUILD_ROOT/linux-${KVER}"
+if [[ -d "$SRC_DIR" ]]; then
+    warn "Source directory already exists, skipping extraction: $SRC_DIR"
+else
+    info "Extracting $TARBALL (this may take a minute) …"
+    tar -xf "$TARBALL"
+fi
+success "Source ready at $SRC_DIR"
+
+cd "$SRC_DIR"
+
+# ── copy and adapt the kernel config ─────────────────────────────────────────
+info "Copying kernel config from $CONFIG_SRC …"
+if [[ "$CONFIG_SRC" == *.gz ]]; then
+    zcat "$CONFIG_SRC" > .config
+else
+    cp "$CONFIG_SRC" .config
+fi
+
+# Distro configs (Debian/Ubuntu) point at signing-key files that only exist
+# inside their own source package. Leaving these set makes the build fail in
+# certs/ with "No such file or directory" or "No rule to make target".
+#
+# SYSTEM_TRUSTED_KEYS / SYSTEM_REVOCATION_KEYS: all Debian versions point at
+# debian/canonical-certs.pem (or revoked variant), which is never in a vanilla
+# tarball — unconditional disable.
+#
+# MODULE_SIG_KEY: Debian 11 (5.10) sets a custom path like 'output/signing_key.pem'
+# that doesn't exist. Debian 12/13 use the upstream default 'certs/signing_key.pem'
+# (auto-generated) or an empty string (also auto-generated). Only intervene when
+# the path is something non-default.
+info "Stripping distro-specific signing-key paths from .config …"
+./scripts/config --disable SYSTEM_TRUSTED_KEYS
+./scripts/config --disable SYSTEM_REVOCATION_KEYS
+
+CURRENT_SIG_KEY=$(awk -F'"' '/^CONFIG_MODULE_SIG_KEY=/ {print $2}' .config)
+if [[ -n "$CURRENT_SIG_KEY" && "$CURRENT_SIG_KEY" != "certs/signing_key.pem" ]]; then
+    # NOTE: don't set to empty here. certs/Makefile falls back to the default
+    # for key generation, but scripts/Makefile.modinst passes the raw config
+    # value to sign-file at modules_install time, and an empty path makes
+    # sign-file's openssl fopen("") fail with a confusing "No such file" error.
+    # Resetting to the literal default fixes both steps.
+    info "  MODULE_SIG_KEY='$CURRENT_SIG_KEY' → resetting to upstream default 'certs/signing_key.pem'"
+    ./scripts/config --set-str MODULE_SIG_KEY "certs/signing_key.pem"
+fi
+
+# Disable LOCALVERSION_AUTO so the package version stays clean
+# (otherwise you get suffixes like '-custom+' or '-custom-g<sha>').
+./scripts/config --disable LOCALVERSION_AUTO
+
+info "Running 'make olddefconfig' to adapt config to kernel $KVER …"
+make olddefconfig
+success "Config updated."
+
+# ── build the Debian packages ─────────────────────────────────────────────────
+NPROC="$(nproc)"
+info "Building Debian packages using $NPROC parallel jobs …"
+info "This typically takes 30–90 minutes depending on your hardware."
+echo
+
+# bindeb-pkg produces:
+#   linux-image-<ver>_...deb   — the kernel image
+#   linux-headers-<ver>_...deb — kernel headers
+#   linux-libc-dev_...deb      — (optional) libc headers
+#
+# DPKG_FLAGS=-d  skips dpkg-buildpackage's build-dependency check.
+# The kernel's debian/control requires debhelper-compat (= 12), which is a
+# pinned legacy version not present on modern Debian/Ubuntu systems.  The
+# actual build only needs debhelper ≥ 13 (already present as 'debhelper'),
+# so overriding the check is safe and the recommended workaround.
+make -j"$NPROC" bindeb-pkg LOCALVERSION="-surf" DPKG_FLAGS=-d
+
+echo
+success "Build complete! Debian packages are in: $BUILD_ROOT"
+ls -lh "$BUILD_ROOT"/*.deb 2>/dev/null || true
+
+cat <<EOF
+
+${GREEN}── Next steps ─────────────────────────────────────────────────────────────${NC}
+Install the new kernel (apt pulls in kmod/initramfs-tools if needed):
+  sudo apt install ${BUILD_ROOT}/linux-image-*.deb ${BUILD_ROOT}/linux-headers-*.deb
+
+Update GRUB and reboot:
+  sudo update-grub
+  sudo reboot
+EOF
