@@ -34,7 +34,8 @@ The script will:
   4. Copy the running kernel's .config (from /boot or /proc/config.gz)
   5. Disable distro-specific signing-key paths and LOCALVERSION_AUTO
   6. Run 'make olddefconfig' to adapt the config to the new version
-  7. Build a set of installable Debian packages via 'make bindeb-pkg'
+  7. Make the headers package trigger DKMS builds on install
+  8. Build a set of installable Debian packages via 'make bindeb-pkg'
 EOF
     exit 1
 }
@@ -66,6 +67,7 @@ declare -A DEPS=(
     [pahole]=dwarves
     [rsync]=rsync          # used during 'make headers_install'
     [cpio]=cpio            # used for initramfs / install paths
+    [dh_listpackages]=debhelper  # used by the kernel's debian/rules (bindeb-pkg)
 )
 # Library headers that aren't on PATH — check the package state instead.
 LIB_PKGS=(libelf-dev libssl-dev)
@@ -223,6 +225,41 @@ info "Running 'make olddefconfig' to adapt config to kernel $KVER …"
 make olddefconfig
 success "Config updated."
 
+# ── make the headers package trigger DKMS ─────────────────────────────────────
+# Upstream's linux-headers package has no postinst, so installing it never runs
+# /etc/kernel/header_postinst.d (where Debian's dkms package has its hook). DKMS
+# modules such as nvidia are then only built if the headers happen to be
+# unpacked before the linux-image postinst runs. Add a postinst that runs the
+# hooks. If a DKMS build fails, configuring the headers package fails too.
+BUILDDEB="scripts/package/builddeb"
+if grep -q 'header_postinst\.d' "$BUILDDEB"; then
+    info "Headers package already runs header_postinst.d hooks."
+else
+    # Insert directly after the line that creates the 'build' symlink.
+    ANCHOR='^[[:space:]]*ln -s.*linux-headers-\$version.*/build"\{0,1\}$'
+    [[ "$(grep -c "$ANCHOR" "$BUILDDEB")" == "1" ]] \
+        || die "Cannot add the headers postinst: $BUILDDEB has an unexpected layout."
+    SNIPPET="$(mktemp)"
+    cat > "$SNIPPET" <<'EOF'
+
+	# Added by surf_build_kernel: run header_postinst.d hooks (e.g. DKMS)
+	mkdir -p "$pdir/DEBIAN"
+	cat > "$pdir/DEBIAN/postinst" <<POSTINST
+#!/bin/sh
+set -e
+export DEB_MAINT_PARAMS="\$*"
+if [ "\$1" = configure ] && [ -d /etc/kernel/header_postinst.d ]; then
+	run-parts --report --exit-on-error --arg="$version" /etc/kernel/header_postinst.d
+fi
+exit 0
+POSTINST
+	chmod 755 "$pdir/DEBIAN/postinst"
+EOF
+    sed -i "\\|$ANCHOR|r $SNIPPET" "$BUILDDEB"
+    rm -f "$SNIPPET"
+    success "Headers package will trigger DKMS on install."
+fi
+
 # ── build the Debian packages ─────────────────────────────────────────────────
 NPROC="$(nproc)"
 info "Building Debian packages using $NPROC parallel jobs …"
@@ -235,10 +272,10 @@ echo
 #   linux-libc-dev_...deb      — (optional) libc headers
 #
 # DPKG_FLAGS=-d  skips dpkg-buildpackage's build-dependency check.
-# The kernel's debian/control requires debhelper-compat (= 12), which is a
-# pinned legacy version not present on modern Debian/Ubuntu systems.  The
-# actual build only needs debhelper ≥ 13 (already present as 'debhelper'),
-# so overriding the check is safe and the recommended workaround.
+# This means dpkg will NOT report missing build dependencies, so everything the
+# build needs must be listed in the dependency check at the top of this script.
+# In particular, without 'debhelper' the whole kernel compiles and packaging
+# then fails with "dh_listpackages: No such file or directory".
 make -j"$NPROC" bindeb-pkg LOCALVERSION="-surf" DPKG_FLAGS=-d
 
 echo
